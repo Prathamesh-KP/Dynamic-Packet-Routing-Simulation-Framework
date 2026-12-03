@@ -5,8 +5,10 @@ import { Graph } from './dsa/Graph';
 import { PriorityQueue } from './dsa/PriorityQueue';
 import { DoublyLinkedList } from './dsa/DoublyLinkedList';
 import { calculateDijkstraShortestPath, buildRoutingHashTableForNode } from './dsa/Dijkstra';
+import { calculateAStarPath } from './dsa/AStar';
+import { calculateKShortestPaths, type AlternativePath } from './dsa/YenKShortest';
 import type { Packet, PacketPriority, PacketHistoryItem } from './types/packet';
-import { createSampleNetwork } from './data/sampleNetwork';
+import { createTopology, TOPOLOGY_PRESETS, type TopologyId } from './data/topologyPresets';
 import { LeftSidebar } from './components/layout/LeftSidebar';
 import { RightSidebar } from './components/layout/RightSidebar';
 import { NetworkCanvas, type ActiveTransmissionState } from './components/network/NetworkCanvas';
@@ -18,11 +20,14 @@ import { SendPacketModal } from './components/network/SendPacketModal';
 import { LinkFailureModal } from './components/network/LinkFailureModal';
 import { CreateNodeModal } from './components/network/CreateNodeModal';
 import { CreateLinkModal } from './components/network/CreateLinkModal';
+import { LandingScreen } from './components/layout/LandingScreen';
 import type { LinkStatus, NodeType } from './dsa/Graph';
 
 export const App: React.FC = () => {
+  const [hasEnteredSimulator, setHasEnteredSimulator] = useState(false);
   // 1. Real custom Graph data structure instance
-  const [graph] = useState<Graph>(() => createSampleNetwork());
+  const [graph, setGraph] = useState<Graph>(() => createTopology('regional-ring'));
+  const [selectedTopology, setSelectedTopology] = useState<TopologyId>('regional-ring');
   const [graphVersion, setGraphVersion] = useState<number>(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<{from: string, to: string} | null>(null);
@@ -39,6 +44,8 @@ export const App: React.FC = () => {
 
   // Selected source router for Routing Table view
   const [routingTableSource, setRoutingTableSource] = useState<string>('R1');
+  const [routingAlgorithm, setRoutingAlgorithm] = useState<'dijkstra' | 'astar'>('dijkstra');
+  const [lastAlternativePaths, setLastAlternativePaths] = useState<AlternativePath[]>([]);
 
   // React state mirrors for reactive UI updates
   const [queuedPackets, setQueuedPackets] = useState<Packet[]>([]);
@@ -68,7 +75,7 @@ export const App: React.FC = () => {
   // 4. Real custom HashTable instance populated via Dijkstra
   const routingHashTable = useMemo(() => {
     return buildRoutingHashTableForNode(graph, routingTableSource);
-  }, [graph, routingTableSource]);
+  }, [graph, routingTableSource, graphVersion]);
 
   const availableRouters = useMemo(() => {
     // using graphVersion to trigger re-computation
@@ -161,6 +168,20 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleTopologyChange = (topologyId: TopologyId) => {
+    if (animationTimerRef.current) window.clearTimeout(animationTimerRef.current);
+    setGraph(createTopology(topologyId));
+    setSelectedTopology(topologyId);
+    setSelectedNodeId(null);
+    setSelectedEdge(null);
+    setActiveTransmission(null);
+    setRoutingTableSource('R1');
+    setLastAlternativePaths([]);
+    packetQueue.clear();
+    setQueuedPackets([]);
+    forceGraphUpdate();
+  };
+
   const handleNodePositionChange = (nodeId: string, x: number, y: number) => {
     const node = graph.getNode(nodeId);
     if (node) {
@@ -218,13 +239,15 @@ export const App: React.FC = () => {
     const now = new Date();
     const timeStr = now.toTimeString().split(' ')[0];
 
-    // 2. Fast Route Resolution: Query HashTable or calculate Dijkstra
+    // 2. Route resolution. Dijkstra can use its cached Hash Table; A* always
+    // evaluates the current visual topology with its coordinate heuristic.
     let path: string[] = [];
     let routeCost: number = Infinity;
     let isSuccess = false;
     let failureReason: string | undefined;
+    const algorithmLabel = routingAlgorithm === 'astar' ? 'A*' : 'Dijkstra';
 
-    if (dequeuedPacket.source === routingTableSource) {
+    if (routingAlgorithm === 'dijkstra' && dequeuedPacket.source === routingTableSource) {
       // Direct O(1) Hash Table Lookup
       const cached = routingHashTable.get(dequeuedPacket.destination);
       if (cached && cached.status === 'active' && cached.path.length > 0) {
@@ -235,21 +258,26 @@ export const App: React.FC = () => {
         failureReason = `Destination "${dequeuedPacket.destination}" unreachable in Hash Table.`;
       }
     } else {
-      // Source differs from current table source: Compute Dijkstra
-      const dijkstraResult = calculateDijkstraShortestPath(
-        graph,
-        dequeuedPacket.source,
-        dequeuedPacket.destination
-      );
+      const routeResult = routingAlgorithm === 'astar'
+        ? calculateAStarPath(graph, dequeuedPacket.source, dequeuedPacket.destination)
+        : calculateDijkstraShortestPath(graph, dequeuedPacket.source, dequeuedPacket.destination);
 
-      if (dijkstraResult.success && dijkstraResult.path.length > 0) {
-        path = dijkstraResult.path;
-        routeCost = dijkstraResult.totalCost;
+      if (routeResult.success && routeResult.path.length > 0) {
+        path = routeResult.path;
+        routeCost = routeResult.totalCost;
         isSuccess = true;
       } else {
-        failureReason = dijkstraResult.reason || 'Unreachable destination';
+        failureReason = routeResult.reason || 'Unreachable destination';
       }
     }
+
+    // Yen's algorithm provides up to two distinct loop-free backup routes.
+    // It uses A* internally and is kept ready for a mid-flight failure.
+    const kPaths = isSuccess
+      ? calculateKShortestPaths(graph, dequeuedPacket.source, dequeuedPacket.destination, 3)
+      : [];
+    const backupPaths = kPaths.filter((candidate) => candidate.path.join('>') !== path.join('>'));
+    setLastAlternativePaths(kPaths);
 
     if (isSuccess && path.length > 0) {
 
@@ -257,6 +285,24 @@ export const App: React.FC = () => {
       let activePath = [...path];
       let activeCost = routeCost;
       let rerouted = false;
+      const calculatePathCost = (candidatePath: string[]) => candidatePath.reduce((sum, nodeId, index) => {
+        if (index === 0) return sum;
+        return sum + (graph.getEdge(candidatePath[index - 1], nodeId)?.cost ?? 0);
+      }, 0);
+      const findUsableBackup = (currentNodeId: string): string[] | null => {
+        for (const candidate of backupPaths) {
+          const currentIndex = candidate.path.indexOf(currentNodeId);
+          if (currentIndex < 0) continue;
+          const suffix = candidate.path.slice(currentIndex);
+          const isActive = suffix.every((nodeId, index) => {
+            const node = graph.getNode(nodeId);
+            if (!node || node.status !== 'active') return false;
+            return index === 0 || graph.getEdge(suffix[index - 1], nodeId)?.status === 'active';
+          });
+          if (isActive) return suffix;
+        }
+        return null;
+      };
 
       // 4. Trigger progressive hop animation across the shortest path
       setActiveTransmission({
@@ -268,7 +314,7 @@ export const App: React.FC = () => {
         status: 'transmitting',
         payload: dequeuedPacket.payload,
         totalCost: activeCost,
-        routingAlgorithm: 'Dijkstra + HashTable O(1)'
+        routingAlgorithm: `${algorithmLabel} + Yen K=3 Backups`
       });
 
       // Animate hop-by-hop traversal
@@ -315,7 +361,7 @@ export const App: React.FC = () => {
             status: 'delivered',
             payload: dequeuedPacket.payload,
             totalCost: activeCost,
-            routingAlgorithm: 'Dijkstra + HashTable O(1)',
+            routingAlgorithm: `${algorithmLabel} + Yen K=3 Backups`,
             wasRerouted: rerouted
           });
 
@@ -354,20 +400,20 @@ export const App: React.FC = () => {
               : `Node ${nextNodeId} went inactive mid-flight`
           });
 
-          // Allow the rerouting visual to display briefly, then compute new path
+          // Prefer a Yen backup that passes through the packet's current router.
+          // If none is still healthy, A* recalculates the best live route.
           animationTimerRef.current = window.setTimeout(() => {
-            const rerouteResult = calculateDijkstraShortestPath(
-              graph,
-              currentNodeId,
-              dequeuedPacket.destination
-            );
+            const backupSuffix = findUsableBackup(currentNodeId);
+            const rerouteResult = backupSuffix
+              ? { success: true, path: backupSuffix, totalCost: calculatePathCost(backupSuffix) }
+              : calculateAStarPath(graph, currentNodeId, dequeuedPacket.destination);
 
             if (rerouteResult.success && rerouteResult.path.length >= 2) {
               // Splice: keep the already-traversed prefix, append the new sub-path
               const traversedPrefix = activePath.slice(0, currentHop); // nodes visited before current
               const newSubPath = rerouteResult.path; // starts with currentNodeId
               activePath = [...traversedPrefix, ...newSubPath];
-              activeCost = activeCost + rerouteResult.totalCost; // cumulative cost
+              activeCost = calculatePathCost(activePath);
 
               // Reset currentHop to point at currentNodeId within the merged path
               currentHop = traversedPrefix.length;
@@ -382,7 +428,7 @@ export const App: React.FC = () => {
                 status: 'transmitting',
                 payload: dequeuedPacket.payload,
                 totalCost: activeCost,
-                routingAlgorithm: 'Dijkstra Reroute',
+                routingAlgorithm: backupSuffix ? 'Yen K-Shortest Backup Route' : 'A* Live Recalculation',
                 wasRerouted: true
               });
 
@@ -444,7 +490,7 @@ export const App: React.FC = () => {
           status: 'transmitting',
           payload: dequeuedPacket.payload,
           totalCost: activeCost,
-          routingAlgorithm: rerouted ? 'Dijkstra Reroute' : 'Dijkstra + HashTable O(1)',
+          routingAlgorithm: rerouted ? 'A* / Yen Reroute' : `${algorithmLabel} + Yen K=3 Backups`,
           wasRerouted: rerouted
         });
         animationTimerRef.current = window.setTimeout(advanceHop, hopInterval);
@@ -528,8 +574,12 @@ export const App: React.FC = () => {
   const congestionNodeCount = Object.values(hopFrequencyMap).filter((freq) => freq >= 2).length;
   const failedLinkCount = graph.getAllEdges(true).filter((e) => e.status === 'failed').length;
 
+  if (!hasEnteredSimulator) {
+    return <LandingScreen onEnter={() => setHasEnteredSimulator(true)} />;
+  }
+
   return (
-    <div className="app-container">
+    <div className="app-container dashboard-enter">
       {/* DASHBOARD BODY */}
       <main className="dashboard-body">
         {/* UPPER ROW: Left Sidebar | Main Topology Area | Right Sidebar */}
@@ -563,6 +613,9 @@ export const App: React.FC = () => {
             onNodePositionChange={handleNodePositionChange}
             onOpenFailureModal={() => setIsLinkFailureModalOpen(true)}
             onToggleLink={handleToggleLinkStatus}
+            topologyOptions={TOPOLOGY_PRESETS}
+            selectedTopologyId={selectedTopology}
+            onTopologyChange={handleTopologyChange}
           />
 
           {/* D. RIGHT SIDEBAR: Typical Operations */}
@@ -597,6 +650,9 @@ export const App: React.FC = () => {
             sourceRouter={routingTableSource}
             onSelectRouter={setRoutingTableSource}
             availableRouters={availableRouters}
+            routingAlgorithm={routingAlgorithm}
+            onRoutingAlgorithmChange={setRoutingAlgorithm}
+            alternativePaths={lastAlternativePaths}
           />
 
           {/* 3. Packet History (Powered by custom Doubly Linked List DSA) */}

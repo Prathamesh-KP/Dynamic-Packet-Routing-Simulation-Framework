@@ -1,6 +1,7 @@
 import React from 'react';
 import { Graph, type NetworkNode, type NetworkEdge, type LinkStatus } from '../../dsa/Graph';
 import type { PacketPriority } from '../../types/packet';
+import type { TopologyId, TopologyPreset } from '../../data/topologyPresets';
 
 // ============================================================================
 // TYPES
@@ -32,6 +33,9 @@ interface NetworkCanvasProps {
   onNodePositionChange?: (nodeId: string, x: number, y: number) => void;
   onOpenFailureModal?: () => void;
   onToggleLink?: (from: string, to: string, currentStatus: LinkStatus) => void;
+  topologyOptions?: TopologyPreset[];
+  selectedTopologyId?: TopologyId;
+  onTopologyChange?: (topologyId: TopologyId) => void;
 }
 
 // ============================================================================
@@ -128,7 +132,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   onSelectEdge,
   onNodePositionChange,
   onOpenFailureModal,
-  onToggleLink
+  onToggleLink,
+  topologyOptions = [],
+  selectedTopologyId,
+  onTopologyChange
 }) => {
   const svgRef = React.useRef<SVGSVGElement>(null);
   const [draggingNode, setDraggingNode] = React.useState<string | null>(null);
@@ -282,6 +289,19 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
         <div className="topology-header-controls">
           <div className="topology-badge-group">
+            {onTopologyChange && topologyOptions.length > 0 && (
+              <label className="topology-map-picker" title="Load a prepared network topology">
+                <span>MAP</span>
+                <select
+                  value={selectedTopologyId}
+                  onChange={(event) => onTopologyChange(event.target.value as TopologyId)}
+                >
+                  {topologyOptions.map((topology) => (
+                    <option key={topology.id} value={topology.id}>{topology.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             <span className="topology-pill">
               {routerCount} {routerCount === 1 ? 'Router' : 'Routers'}
               {deviceCount > 0 ? ` + ${deviceCount} Devices` : ''}
@@ -340,7 +360,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
                 <span>
                   <strong>⚡ REROUTING:</strong>{' '}
                   {activeTransmission.packetId} — Link failure detected at hop{' '}
-                  {activeTransmission.path[activeTransmission.currentHopIndex]} | Recalculating Dijkstra...
+                  {activeTransmission.path[activeTransmission.currentHopIndex]} | Selecting Yen backup or recalculating with A*...
                 </span>
               </div>
             ) : (
@@ -353,7 +373,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
               >
                 <span className="pulse-indicator status-dot-inline" />
                 <span>
-                  <strong>{activeTransmission.wasRerouted ? 'DIJKSTRA REROUTED:' : 'DIJKSTRA OPTIMAL:'}</strong>{' '}
+                  <strong>{activeTransmission.wasRerouted ? 'ROUTE REROUTED:' : 'OPTIMAL ROUTE:'}</strong>{' '}
                   {activeTransmission.packetId} [{activeTransmission.source} ➜{' '}
                   {activeTransmission.destination}] | Route:{' '}
                   {activeTransmission.path.join(' ➔ ')} | Cost:{' '}
@@ -687,6 +707,8 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
               const midY = (src.y + dst.y) / 2;
               const isFailed = edge.status === 'failed';
               const isInActivePath = isEdgeInActivePath(edge.from, edge.to);
+              const isSelected = selectedEdge?.from === edge.from && selectedEdge?.to === edge.to || selectedEdge?.from === edge.to && selectedEdge?.to === edge.from;
+              if (!isFailed && !isInActivePath && !isSelected) return null;
               const bidir = isBidirectional(edge.from, edge.to);
 
               // Perpendicular offset to avoid overlapping the line
@@ -1096,7 +1118,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           <div className="canvas-stat">
             <span className="stat-bullet bg-emerald" />
             <span>
-              Routing Core: <strong>Dijkstra (Binary Min-Heap)</strong>
+              Routing Core: <strong>{activeTransmission?.routingAlgorithm || 'Dijkstra / A* Ready'}</strong>
             </span>
           </div>
           <div className="canvas-stat">
@@ -1115,7 +1137,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
                   ? activeTransmission.status === 'dropped'
                     ? 'Unreachable'
                     : activeTransmission.status === 'rerouting'
-                    ? 'Rerouting — Recalculating Dijkstra...'
+                    ? `Rerouting — ${activeTransmission.routingAlgorithm || 'Recalculating route'}...`
                     : `${activeTransmission.wasRerouted ? '(Rerouted) ' : ''}${activeTransmission.path.join(' ➔ ')} (Cost: ${
                         activeTransmission.totalCost ?? 0
                       })`

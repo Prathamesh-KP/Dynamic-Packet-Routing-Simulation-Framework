@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { CachedRouteRecord } from '../../dsa/Dijkstra';
 import { HashTable, type HashTableDiagnostics } from '../../dsa/HashTable';
+import type { AlternativePath } from '../../dsa/YenKShortest';
 
 interface RoutingTablePanelProps {
   routingHashTable: HashTable<CachedRouteRecord>;
@@ -8,13 +9,19 @@ interface RoutingTablePanelProps {
   onSelectRouter?: (routerId: string) => void;
   availableRouters?: Array<{ id: string; name: string }>;
   onLookupRoute?: (destinationId: string) => void;
+  routingAlgorithm?: 'dijkstra' | 'astar';
+  onRoutingAlgorithmChange?: (algorithm: 'dijkstra' | 'astar') => void;
+  alternativePaths?: AlternativePath[];
 }
 
 export const RoutingTablePanel: React.FC<RoutingTablePanelProps> = ({
   routingHashTable,
   sourceRouter = 'R1',
   onSelectRouter,
-  availableRouters = []
+  availableRouters = [],
+  routingAlgorithm = 'dijkstra',
+  onRoutingAlgorithmChange,
+  alternativePaths = []
 }) => {
   // Sourced directly from custom HashTable data structure
   const entries: CachedRouteRecord[] = routingHashTable.values();
@@ -70,6 +77,17 @@ export const RoutingTablePanel: React.FC<RoutingTablePanelProps> = ({
                   Node {r.id}
                 </option>
               ))}
+            </select>
+          )}
+          {onRoutingAlgorithmChange && (
+            <select
+              className="router-table-select"
+              value={routingAlgorithm}
+              onChange={(e) => onRoutingAlgorithmChange(e.target.value as 'dijkstra' | 'astar')}
+              title="Choose the algorithm used for the primary route"
+            >
+              <option value="dijkstra">Dijkstra</option>
+              <option value="astar">A* Search</option>
             </select>
           )}
           <span className="panel-badge badge-neutral">Hash Table O(1)</span>
@@ -129,6 +147,26 @@ export const RoutingTablePanel: React.FC<RoutingTablePanelProps> = ({
           </div>
         )}
       </form>
+
+      <div className="alternative-routes" aria-live="polite">
+        <div className="alternative-routes-header">
+          <span>YEN'S K-SHORTEST PATHS</span>
+          <span className="panel-badge badge-neutral">K = 3 Backup Routes</span>
+        </div>
+        {alternativePaths.length > 0 ? (
+          <ol className="alternative-route-list">
+            {alternativePaths.map((route, index) => (
+              <li key={`${route.path.join('-')}-${index}`} className={index === 0 ? 'primary-route' : 'backup-route'}>
+                <strong>{index === 0 ? 'Primary' : `Backup ${index}`}</strong>
+                <span>{route.path.join(' → ')}</span>
+                <em>Cost {route.totalCost}</em>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="alternative-routes-empty">Send a packet to calculate up to three loop-free routes.</p>
+        )}
+      </div>
 
       {/* Main Table Body (Sourced from HashTable) */}
       <div className="panel-body table-container">
